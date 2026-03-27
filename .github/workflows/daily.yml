@@ -1,0 +1,180 @@
+name: Daily Short Clip Generation
+
+on:
+  schedule:
+    # 毎日 0:00 JST (15:00 UTC前日) と 12:00 JST (03:00 UTC)
+    - cron: '0 15 * * *'
+    - cron: '0 3 * * *'
+  workflow_dispatch:  # 手動実行用
+
+env:
+  PYTHON_VERSION: '3.11'
+  WORKDIR: /tmp/youtube-clips
+
+jobs:
+  check-and-generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create work directory
+        run: mkdir -p ${{ env.WORKDIR }}
+
+      - name: Check for BGM placeholder
+        run: |
+          if [ ! -f assets/bgm.mp3 ] || [ ! -s assets/bgm.mp3 ]; then
+            echo "[WARN] BGM file is empty or missing, generating silent placeholder..."
+            ffmpeg -f lavfi -i anullsrc=r=44100:cl=stereo -t 60 -q:a 9 -acodec libmp3lame assets/bgm.mp3
+          fi
+
+      - name: Monitor recently ended streams
+        id: monitor
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          TARGET_CHANNEL_ID: ${{ secrets.TARGET_CHANNEL_ID }}
+        run: |
+          python scripts/monitor.py > ${{ env.WORKDIR }}/streams.json
+          COUNT=$(python -c "import json; data=json.load(open('${{ env.WORKDIR }}/streams.json')); print(len(data))")
+          echo "stream_count=${COUNT}" >> $GITHUB_OUTPUT
+          echo "[INFO] Found ${COUNT} recently ended stream(s)"
+          cat ${{ env.WORKDIR }}/streams.json
+
+      - name: Process each stream
+        if: steps.monitor.outputs.stream_count != '0'
+        env:
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          TARGET_CHANNEL_ID: ${{ secrets.TARGET_CHANNEL_ID }}
+        run: |
+          python - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import shutil
+          from pathlib import Path
+          from datetime import datetime, timezone
+
+          sys.path.insert(0, 'scripts')
+          from download import download_video_and_chat
+          from score import parse_chat_events, get_top_segments, get_video_duration
+          from edit_short import build_short
+          from upload import upload_video, make_short_title
+
+          workdir = os.environ['WORKDIR']
+          streams_file = f'{workdir}/streams.json'
+
+          with open(streams_file, encoding='utf-8') as f:
+              streams = json.load(f)
+
+          if not streams:
+              print("[INFO] No streams to process")
+              sys.exit(0)
+
+          scores_base = 'scores'
+          now = datetime.now(timezone.utc)
+          ym = now.strftime('%Y-%m')
+          scores_dir = f'{scores_base}/{ym}'
+          Path(scores_dir).mkdir(parents=True, exist_ok=True)
+
+          for stream in streams:
+              video_id = stream['video_id']
+              title = stream['title']
+              print(f"\n{'='*60}")
+              print(f"[INFO] Processing: {video_id} - {title}")
+
+              dl_dir = f'{workdir}/{video_id}'
+              try:
+                  # ダウンロード
+                  dl = download_video_and_chat(video_id, dl_dir)
+                  video_path = dl['video_path']
+                  chat_path = dl['chat_path']
+
+                  # スコア計算
+                  duration = get_video_duration(video_path)
+                  events = parse_chat_events(chat_path) if chat_path else []
+
+                  # ショート用: top3（各15-20秒）
+                  short_durations = [20, 15, 15]  # rank 1, 2, 3 の順
+                  segments = get_top_segments(
+                      events, duration, top_n=10,
+                      segment_durations=[20, 15, 15] + [30]*7,
+                      min_gap_sec=60.0
+                  )
+
+                  # スコアをJSONに保存
+                  score_data = {
+                      'video_id': video_id,
+                      'title': title,
+                      'processed_at': now.isoformat(),
+                      'actual_end_time': stream.get('actual_end_time', ''),
+                      'top_segments': segments,
+                  }
+                  score_file = f'{scores_dir}/{video_id}.json'
+                  with open(score_file, 'w', encoding='utf-8') as f:
+                      json.dump(score_data, f, ensure_ascii=False, indent=2)
+                  print(f"[INFO] Scores saved: {score_file}")
+
+                  # ショート動画生成
+                  short_output = f'{workdir}/{video_id}_short.mp4'
+                  build_short(video_path, segments, 'assets/bgm.mp3', short_output)
+
+                  # アップロード
+                  short_title = make_short_title(title)
+                  description = (
+                      f'「{title}」の神回TOP3をまとめました！\n\n'
+                      f'#切り抜き #Shorts #ゲーム実況'
+                  )
+                  uploaded_id = upload_video(
+                      video_path=short_output,
+                      title=short_title,
+                      description=description,
+                      tags=['切り抜き', 'Shorts', 'ゲーム実況', '神回'],
+                      is_short=True,
+                  )
+                  print(f"[SUCCESS] Uploaded short: https://youtube.com/watch?v={uploaded_id}")
+
+              except Exception as e:
+                  print(f"[ERROR] Failed to process {video_id}: {e}", file=sys.stderr)
+                  import traceback
+                  traceback.print_exc()
+              finally:
+                  # ダウンロードファイルを削除（ディスク節約）
+                  if Path(dl_dir).exists():
+                      shutil.rmtree(dl_dir, ignore_errors=True)
+
+          print("\n[INFO] All streams processed")
+          PYEOF
+
+      - name: Commit score data
+        if: steps.monitor.outputs.stream_count != '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add scores/
+          if git diff --staged --quiet; then
+            echo "[INFO] No new score data to commit"
+          else
+            git commit -m "chore: add clip scores $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git push origin ${{ github.ref_name }}
+          fi

@@ -1,0 +1,219 @@
+name: Monthly Long Clip Generation
+
+on:
+  schedule:
+    # 毎月1日 0:00 JST (前月末 15:00 UTC)
+    - cron: '0 15 L * *'
+  workflow_dispatch:
+    inputs:
+      target_year_month:
+        description: '対象年月 (例: 2024-03)。未指定なら前月を使用'
+        required: false
+        default: ''
+
+env:
+  PYTHON_VERSION: '3.11'
+  WORKDIR: /tmp/youtube-monthly
+
+jobs:
+  generate-monthly-top10:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: 'pip'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create work directory
+        run: mkdir -p ${{ env.WORKDIR }}
+
+      - name: Check for BGM placeholder
+        run: |
+          if [ ! -f assets/bgm.mp3 ] || [ ! -s assets/bgm.mp3 ]; then
+            echo "[WARN] BGM file is empty or missing, generating silent placeholder..."
+            ffmpeg -f lavfi -i anullsrc=r=44100:cl=stereo -t 60 -q:a 9 -acodec libmp3lame assets/bgm.mp3
+          fi
+
+      - name: Determine target year-month
+        id: target_ym
+        run: |
+          if [ -n "${{ github.event.inputs.target_year_month }}" ]; then
+            YM="${{ github.event.inputs.target_year_month }}"
+          else
+            # 前月を計算
+            YM=$(date -u -d "$(date +%Y-%m-01) -1 day" +%Y-%m)
+          fi
+          echo "ym=${YM}" >> $GITHUB_OUTPUT
+          YEAR=$(echo $YM | cut -d'-' -f1)
+          MONTH=$(echo $YM | cut -d'-' -f2)
+          echo "year=${YEAR}" >> $GITHUB_OUTPUT
+          echo "month=${MONTH}" >> $GITHUB_OUTPUT
+          echo "[INFO] Target year-month: ${YM}"
+
+      - name: Aggregate monthly scores
+        id: aggregate
+        run: |
+          YM="${{ steps.target_ym.outputs.ym }}"
+          SCORES_DIR="scores/${YM}"
+
+          if [ ! -d "${SCORES_DIR}" ] || [ -z "$(ls -A ${SCORES_DIR}/*.json 2>/dev/null)" ]; then
+            echo "[WARN] No score data found for ${YM}"
+            echo "has_data=false" >> $GITHUB_OUTPUT
+          else
+            echo "has_data=true" >> $GITHUB_OUTPUT
+            echo "[INFO] Found score files in ${SCORES_DIR}"
+            ls -la "${SCORES_DIR}"
+          fi
+
+      - name: Build monthly TOP10 and generate long video
+        if: steps.aggregate.outputs.has_data == 'true'
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          TARGET_YEAR: ${{ steps.target_ym.outputs.year }}
+          TARGET_MONTH: ${{ steps.target_ym.outputs.month }}
+          TARGET_YM: ${{ steps.target_ym.outputs.ym }}
+        run: |
+          python - << 'PYEOF'
+          import json
+          import os
+          import sys
+          import shutil
+          from pathlib import Path
+
+          sys.path.insert(0, 'scripts')
+          from download import download_video_and_chat
+          from edit_long import build_long, CLIP_DURATION
+          from upload import upload_video, make_long_title
+
+          workdir = os.environ['WORKDIR']
+          ym = os.environ['TARGET_YM']
+          year = int(os.environ['TARGET_YEAR'])
+          month = int(os.environ['TARGET_MONTH'])
+          scores_dir = f'scores/{ym}'
+
+          # 全スコアファイルを読み込み
+          all_segments = []
+          score_files = sorted(Path(scores_dir).glob('*.json'))
+          print(f"[INFO] Loading {len(score_files)} score file(s) from {scores_dir}")
+
+          for sf in score_files:
+              with open(sf, encoding='utf-8') as f:
+                  data = json.load(f)
+              video_id = data['video_id']
+              title = data['title']
+              segments = data.get('top_segments', [])
+
+              for seg in segments:
+                  all_segments.append({
+                      'video_id': video_id,
+                      'title': title,
+                      'start': seg['start'],
+                      'duration': CLIP_DURATION,  # ロングは一律30秒
+                      'score': seg['score'],
+                  })
+
+          if not all_segments:
+              print("[WARN] No segments found in score files")
+              sys.exit(0)
+
+          # スコア降順でtop10を選択（同一動画からの偏りを防ぐため最大3シーン/動画）
+          MAX_PER_VIDEO = 3
+          video_counts = {}
+          top10 = []
+          sorted_segs = sorted(all_segments, key=lambda x: x['score'], reverse=True)
+
+          for seg in sorted_segs:
+              if len(top10) >= 10:
+                  break
+              vid = seg['video_id']
+              count = video_counts.get(vid, 0)
+              if count >= MAX_PER_VIDEO:
+                  continue
+              video_counts[vid] = count + 1
+              top10.append(seg)
+
+          if len(top10) < 10:
+              print(f"[WARN] Only {len(top10)} segments available (target: 10)")
+
+          # ランク付け
+          for i, seg in enumerate(top10):
+              seg['rank'] = i + 1  # rank 1 = 最高スコア
+
+          print(f"[INFO] Monthly TOP{len(top10)} segments:")
+          for seg in top10:
+              print(f"  #{seg['rank']:2d} score={seg['score']:.1f} "
+                    f"video={seg['video_id']} start={seg['start']:.1f}s "
+                    f"title={seg['title'][:30]}")
+
+          # 必要な動画をダウンロード
+          needed_videos = list({seg['video_id'] for seg in top10})
+          video_paths = {}
+          for video_id in needed_videos:
+              dl_dir = f'{workdir}/dl_{video_id}'
+              try:
+                  print(f"\n[INFO] Downloading video: {video_id}")
+                  dl = download_video_and_chat(video_id, dl_dir)
+                  video_paths[video_id] = dl['video_path']
+              except Exception as e:
+                  print(f"[ERROR] Failed to download {video_id}: {e}", file=sys.stderr)
+                  # このビデオのセグメントを除外
+                  top10 = [s for s in top10 if s['video_id'] != video_id]
+
+          # video_pathをセグメントに追加
+          monthly_data = []
+          for seg in top10:
+              if seg['video_id'] not in video_paths:
+                  continue
+              seg['video_path'] = video_paths[seg['video_id']]
+              monthly_data.append(seg)
+
+          if not monthly_data:
+              print("[ERROR] No valid segments after download", file=sys.stderr)
+              sys.exit(1)
+
+          # ロング動画生成
+          long_output = f'{workdir}/monthly_top10.mp4'
+          build_long(monthly_data, 'assets/bgm.mp3', long_output)
+
+          # アップロード
+          long_title = make_long_title(year, month)
+          description = (
+              f'{year}年{month:02d}月の配信から、最も盛り上がった瞬間TOP{len(monthly_data)}をまとめました！\n\n'
+              f'チャットの盛り上がり・スパチャを分析して自動選出しています。\n\n'
+              f'#切り抜き #ゲーム実況 #月間まとめ'
+          )
+          tags = ['切り抜き', 'ゲーム実況', '月間まとめ', 'TOP10', f'{year}年{month:02d}月']
+          uploaded_id = upload_video(
+              video_path=long_output,
+              title=long_title,
+              description=description,
+              tags=tags,
+              is_short=False,
+          )
+          print(f"\n[SUCCESS] Uploaded monthly long: https://youtube.com/watch?v={uploaded_id}")
+
+          # ローカルファイル削除
+          for dl_dir in [f'{workdir}/dl_{vid}' for vid in needed_videos]:
+              shutil.rmtree(dl_dir, ignore_errors=True)
+          PYEOF
+
+      - name: Skip if no data
+        if: steps.aggregate.outputs.has_data == 'false'
+        run: |
+          echo "[INFO] No score data available for ${{ steps.target_ym.outputs.ym }}, skipping."
